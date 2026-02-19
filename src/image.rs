@@ -12,11 +12,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::nmp_hdr::*;
-use crate::transfer::encode_request;
-use crate::transfer::next_seq_id;
-use crate::transfer::open_port;
-use crate::transfer::transceive;
-use crate::transfer::SerialSpecs;
+use crate::transport::next_seq_id;
+use crate::transport::Transport;
 
 fn get_rc(response_body: &serde_cbor::Value) -> Option<u32> {
     let mut rc: Option<u32> = None;
@@ -57,24 +54,20 @@ fn check_answer(request_header: &NmpHdr, response_header: &NmpHdr) -> bool {
     true
 }
 
-pub fn erase(specs: &SerialSpecs, slot: Option<u32>) -> Result<(), Error> {
+pub fn erase<T: Transport>(transport: &mut T, slot: Option<u32>) -> Result<(), Error> {
     info!("erase request");
-
-    // open serial port
-    let mut port = open_port(specs)?;
 
     let req = ImageEraseReq { slot: slot };
     let body = serde_cbor::to_vec(&req)?;
     // send request
-    let (data, request_header) = encode_request(
-        specs.linelength,
+    let (data, request_header) = transport.encode_request(
         NmpOp::Write,
         NmpGroup::Image,
         NmpIdImage::Erase,
         &body,
         next_seq_id(),
     )?;
-    let (response_header, response_body) = transceive(&mut *port, &data)?;
+    let (response_header, response_body) = transport.transceive(&data)?;
 
     if !check_answer(&request_header, &response_header) {
         bail!("wrong answer types")
@@ -90,11 +83,8 @@ pub fn erase(specs: &SerialSpecs, slot: Option<u32>) -> Result<(), Error> {
     Ok(())
 }
 
-pub fn test(specs: &SerialSpecs, hash: Vec<u8>, confirm: Option<bool>) -> Result<(), Error> {
+pub fn test<T: Transport>(transport: &mut T, hash: Vec<u8>, confirm: Option<bool>) -> Result<(), Error> {
     info!("set image pending request");
-
-    // open serial port
-    let mut port = open_port(specs)?;
 
     let req = ImageStateReq {
         hash: hash,
@@ -102,15 +92,14 @@ pub fn test(specs: &SerialSpecs, hash: Vec<u8>, confirm: Option<bool>) -> Result
     };
     let body = serde_cbor::to_vec(&req)?;
     // send request
-    let (data, request_header) = encode_request(
-        specs.linelength,
+    let (data, request_header) = transport.encode_request(
         NmpOp::Write,
         NmpGroup::Image,
         NmpIdImage::State,
         &body,
         next_seq_id(),
     )?;
-    let (response_header, response_body) = transceive(&mut *port, &data)?;
+    let (response_header, response_body) = transport.transceive(&data)?;
 
     if !check_answer(&request_header, &response_header) {
         bail!("wrong answer types")
@@ -126,24 +115,20 @@ pub fn test(specs: &SerialSpecs, hash: Vec<u8>, confirm: Option<bool>) -> Result
     Ok(())
 }
 
-pub fn list(specs: &SerialSpecs) -> Result<ImageStateRsp, Error> {
+pub fn list<T: Transport>(transport: &mut T) -> Result<ImageStateRsp, Error> {
     info!("send image list request");
-
-    // open serial port
-    let mut port = open_port(specs)?;
 
     // send request
     let body: Vec<u8> =
         serde_cbor::to_vec(&std::collections::BTreeMap::<String, String>::new()).unwrap();
-    let (data, request_header) = encode_request(
-        specs.linelength,
+    let (data, request_header) = transport.encode_request(
         NmpOp::Read,
         NmpGroup::Image,
         NmpIdImage::State,
         &body,
         next_seq_id(),
     )?;
-    let (response_header, response_body) = transceive(&mut *port, &data)?;
+    let (response_header, response_body) = transport.transceive(&data)?;
 
     if !check_answer(&request_header, &response_header) {
         bail!("wrong answer types")
@@ -155,8 +140,8 @@ pub fn list(specs: &SerialSpecs) -> Result<ImageStateRsp, Error> {
     Ok(ans)
 }
 
-pub fn upload<F>(
-    specs: &SerialSpecs,
+pub fn upload<T: Transport, F>(
+    transport: &mut T,
     filename: &PathBuf,
     slot: u8,
     mut progress: Option<F>,
@@ -178,8 +163,7 @@ where
     }
     info!("flashing to slot {}", slot);
 
-    // open serial port
-    let mut port = open_port(specs)?;
+    let mtu = transport.mtu();
 
     // load file
     let data = read(filename)?;
@@ -190,10 +174,11 @@ where
     let start_time = Instant::now();
     let mut sent_blocks: u32 = 0;
     let mut confirmed_blocks: u32 = 0;
+    let nb_retry_max = 4; // Default retry count
     loop {
-        let mut nb_retry = specs.nb_retry;
+        let mut nb_retry = nb_retry_max;
         let off_start = off;
-        let mut try_length = specs.mtu;
+        let mut try_length = mtu;
         debug!("try_length: {}", try_length);
         let seq_id = next_seq_id();
         loop {
@@ -229,8 +214,7 @@ where
 
             // convert to bytes with CBOR
             let body = serde_cbor::to_vec(&req)?;
-            let (chunk, request_header) = encode_request(
-                specs.linelength,
+            let (chunk, request_header) = transport.encode_request(
                 NmpOp::Write,
                 NmpGroup::Image,
                 NmpIdImage::Upload,
@@ -239,8 +223,8 @@ where
             )?;
 
             // test if too long
-            if chunk.len() > specs.mtu {
-                let reduce = chunk.len() - specs.mtu;
+            if chunk.len() > mtu {
+                let reduce = chunk.len() - mtu;
                 if reduce > try_length {
                     bail!("MTU too small");
                 }
@@ -254,7 +238,7 @@ where
 
             // send request
             sent_blocks += 1;
-            let (response_header, response_body) = match transceive(&mut *port, &chunk) {
+            let (response_header, response_body) = match transport.transceive(&chunk) {
                 Ok(ret) => ret,
                 Err(e) if e.to_string() == "Operation timed out" => {
                     if nb_retry == 0 {
@@ -312,10 +296,6 @@ where
         if off == data.len() {
             break;
         }
-
-        // The first packet was sent and the device has cleared its internal flash
-        // We can now lower the timeout in case of failed transmission
-        port.set_timeout(Duration::from_millis(specs.subsequent_timeout_ms as u64))?;
     }
 
     let elapsed = start_time.elapsed().as_secs_f64().round();

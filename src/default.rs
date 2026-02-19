@@ -7,29 +7,22 @@ use serde_cbor;
 use serde_json;
 
 use crate::nmp_hdr::*;
-use crate::transfer::encode_request;
-use crate::transfer::next_seq_id;
-use crate::transfer::open_port;
-use crate::transfer::transceive;
-use crate::transfer::SerialSpecs;
+use crate::transport::next_seq_id;
+use crate::transport::Transport;
 
-pub fn reset(specs: &SerialSpecs) -> Result<(), Error> {
+pub fn reset<T: Transport>(transport: &mut T) -> Result<(), Error> {
     info!("send reset request");
-
-    // open serial port
-    let mut port = open_port(specs)?;
 
     // send request
     let body = Vec::new();
-    let (data, request_header) = encode_request(
-        specs.linelength,
+    let (data, request_header) = transport.encode_request(
         NmpOp::Write,
         NmpGroup::Default,
         NmpIdDef::Reset,
         &body,
         next_seq_id(),
     )?;
-    let (response_header, response_body) = transceive(&mut *port, &data)?;
+    let (response_header, response_body) = transport.transceive(&data)?;
     
     // verify sequence id
     if response_header.seq != request_header.seq {
