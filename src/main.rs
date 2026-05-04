@@ -68,6 +68,21 @@ struct Cli {
     #[arg(short, long, default_value_t = 115_200)]
     baudrate: u32,
 
+    #[cfg(feature = "i2c")]
+    /// I2C bus device path — enables I2C transport when set (e.g. /dev/i2c-1)
+    #[arg(long)]
+    i2c_bus: Option<String>,
+
+    #[cfg(feature = "i2c")]
+    /// 7-bit I2C target address, decimal (default: 96 = 0x60)
+    #[arg(long, default_value_t = 0x60)]
+    i2c_address: u16,
+
+    #[cfg(feature = "i2c")]
+    /// Delay in ms between write and first read poll (default: 100)
+    #[arg(long, default_value_t = 100)]
+    i2c_process_delay: u64,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -88,6 +103,23 @@ impl From<&Cli> for SerialSpecs {
 impl Cli {
     fn is_udp(&self) -> bool {
         self.host.is_some()
+    }
+
+    #[cfg(feature = "i2c")]
+    fn is_i2c(&self) -> bool {
+        self.i2c_bus.is_some()
+    }
+
+    #[cfg(feature = "i2c")]
+    fn i2c_specs(&self) -> I2cSpecs {
+        I2cSpecs {
+            bus: self.i2c_bus.clone().unwrap_or_else(|| "/dev/i2c-1".into()),
+            address: self.i2c_address,
+            timeout_ms: self.initial_timeout_s * 1000,
+            process_delay_ms: self.i2c_process_delay,
+            mtu: self.mtu,
+            retry_interval_ms: 10,
+        }
     }
 
     fn udp_specs(&self) -> UdpSpecs {
@@ -299,12 +331,24 @@ fn main() {
     .unwrap_or_else(|_| SimpleLogger::init(LevelFilter::Info, Default::default()).unwrap());
 
     // Build transport connection
-    let conn = if cli.is_udp() {
-        let udp_specs = cli.udp_specs();
-        info!("Using UDP transport: {}:{}", udp_specs.host, udp_specs.port);
-        ConnSpec::Udp(udp_specs)
-    } else {
-        // Auto-detect serial device if not specified
+    let conn = 'transport: {
+        #[cfg(feature = "i2c")]
+        if cli.is_i2c() {
+            info!(
+                "Using I2C transport: bus={} addr=0x{:02x}",
+                cli.i2c_bus.as_deref().unwrap_or("/dev/i2c-1"),
+                cli.i2c_address
+            );
+            break 'transport ConnSpec::I2c(cli.i2c_specs());
+        }
+
+        if cli.is_udp() {
+            let udp_specs = cli.udp_specs();
+            info!("Using UDP transport: {}:{}", udp_specs.host, udp_specs.port);
+            break 'transport ConnSpec::Udp(udp_specs);
+        }
+
+        // Serial transport — auto-detect device if not specified
         if cli.device.is_empty() {
             let mut bootloaders = Vec::new();
             if let Ok(ports) = available_ports() {
