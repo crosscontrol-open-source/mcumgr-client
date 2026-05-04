@@ -38,11 +38,16 @@ pub trait Transport {
     fn linelength(&self) -> usize;
 }
 
-/// Connection specification - either serial or UDP
+#[cfg(feature = "i2c")]
+use crate::i2c_transport::{I2cSpecs, I2cTransport};
+
+/// Connection specification - either serial, UDP, or I2C
 #[derive(Debug, Clone)]
 pub enum ConnSpec {
     Serial(SerialSpecs),
     Udp(UdpSpecs),
+    #[cfg(feature = "i2c")]
+    I2c(I2cSpecs),
 }
 
 impl ConnSpec {
@@ -55,6 +60,11 @@ impl ConnSpec {
             }
             ConnSpec::Udp(specs) => {
                 let transport = UdpTransport::new(specs)?;
+                Ok(Box::new(transport))
+            }
+            #[cfg(feature = "i2c")]
+            ConnSpec::I2c(specs) => {
+                let transport = I2cTransport::new(specs)?;
                 Ok(Box::new(transport))
             }
         }

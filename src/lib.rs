@@ -1,6 +1,8 @@
 mod default;
 mod fs;
 mod image;
+#[cfg(feature = "i2c")]
+mod i2c_transport;
 mod nmp_hdr;
 mod os;
 mod settings;
@@ -25,3 +27,5 @@ pub use crate::settings::{
 pub use crate::shell::shell_exec;
 pub use crate::stat::{stat_list, stat_read};
 pub use crate::transfer::{ConnSpec, SerialSpecs, SerialTransport, Transport, UdpSpecs, UdpTransport};
+#[cfg(feature = "i2c")]
+pub use crate::i2c_transport::{I2cSpecs, I2cTransport};
