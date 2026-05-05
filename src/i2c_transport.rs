@@ -30,7 +30,7 @@ impl Default for I2cSpecs {
             bus: "/dev/i2c-1".to_string(),
             address: 0x60,
             timeout_ms: 5000,
-            process_delay_ms: 100,
+            process_delay_ms: 10,
             mtu: 512,
             retry_interval_ms: 10,
         }
@@ -95,26 +95,35 @@ impl Transport for I2cTransport {
             pkt_len
         );
 
-        // Single write transaction
-        self.device
-            .write(&frame)
-            .with_context(|| "I2C write failed")?;
+        // The Intel DW I2C TX FIFO is 64 bytes deep; the kernel driver issues a
+        // separate START/STOP for each FIFO fill regardless of message size.
+        // Sending 64-byte chunks explicitly matches this hardware reality and keeps
+        // each write() syscall completing cleanly.
+        const WRITE_CHUNK_SIZE: usize = 64;
+        for chunk in frame.chunks(WRITE_CHUNK_SIZE) {
+            self.device
+                .write(chunk)
+                .with_context(|| "I2C write failed")?;
+        }
 
-        // Wait for target to process request
+        // Wait for target to process request (flash write can take >100 ms)
         thread::sleep(Duration::from_millis(self.specs.process_delay_ms));
 
-        // Polling read loop — one fixed-size read transaction per iteration
-        let read_len = 2 + self.specs.mtu;
+        // Polling read loop — reads in chunks of CHUNK_SIZE bytes to work around
+        // host I2C controller FIFO limits (e.g. Intel DW I2C: 64-byte RX FIFO).
+        // First chunk fetches the 2-byte LEN prefix; subsequent chunks fill the rest.
+        const CHUNK_SIZE: usize = 64;
         let deadline =
             Instant::now() + Duration::from_millis(self.specs.timeout_ms as u64);
 
         loop {
-            let mut buf = vec![0u8; read_len];
+            // First chunk: always read CHUNK_SIZE bytes to get the LEN prefix
+            let mut first_chunk = vec![0u8; CHUNK_SIZE];
             self.device
-                .read(&mut buf)
+                .read(&mut first_chunk)
                 .with_context(|| "I2C read failed")?;
 
-            let resp_len = BigEndian::read_u16(&buf[0..2]) as usize;
+            let resp_len = BigEndian::read_u16(&first_chunk[0..2]) as usize;
 
             if resp_len == 0 {
                 if Instant::now() >= deadline {
@@ -152,9 +161,23 @@ impl Transport for I2cTransport {
                 );
             }
 
+            // Assemble full response: read additional chunks until we have all bytes
+            let total_needed = 2 + resp_len;
+            let mut buf = first_chunk;
+            while buf.len() < total_needed {
+                let remaining = total_needed - buf.len();
+                let chunk_size = remaining.min(CHUNK_SIZE);
+                let mut chunk = vec![0u8; chunk_size];
+                self.device
+                    .read(&mut chunk)
+                    .with_context(|| "I2C chunk read failed")?;
+                buf.extend_from_slice(&chunk);
+            }
+
             debug!("I2C RX: SMP payload {} bytes", resp_len);
 
             let smp_data: Vec<u8> = buf[2..2 + resp_len].to_vec();
+            debug!("I2C RX raw bytes: {:02x?}", &smp_data);
             let mut cursor = Cursor::new(&smp_data);
 
             // Parse SMP header
